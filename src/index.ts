@@ -28,6 +28,28 @@ const EXPORT_LIMIT = process.env.EXPORT_LIMIT ? Number(process.env.EXPORT_LIMIT)
 const SKIP_EXPORTED = parseBooleanEnv(process.env.SKIP_EXPORTED, true);
 const EXPORTED_STATE_FILENAME = ".exported-pages.json";
 
+// ==================== 速率限制处理 ====================
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 5, baseDelay = 1000): Promise<T> {
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      if (err.code === 'rate_limited' || err.status === 429) {
+        const waitTime = baseDelay * Math.pow(2, i);
+        console.warn(`  ⏳ Rate limited, waiting ${waitTime}ms... (retry ${i + 1}/${maxRetries})`);
+        await delay(waitTime);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Max retries exceeded`);
+}
+
 // ==================== 初始化 ====================
 if (!NOTION_API_KEY) {
   console.error("❌ 缺少 NOTION_API_KEY，请设置环境变量");
@@ -202,11 +224,13 @@ async function getBlockChildren(blockId: string): Promise<any[]> {
   let cursor: string | undefined;
 
   do {
-    const response = await notion.blocks.children.list({
-      block_id: blockId,
-      start_cursor: cursor,
-      page_size: 100,
-    });
+    const response = await withRetry(() =>
+      notion.blocks.children.list({
+        block_id: blockId,
+        start_cursor: cursor,
+        page_size: 100,
+      })
+    );
 
     for (const block of response.results) {
       const b = block as any;
@@ -217,6 +241,8 @@ async function getBlockChildren(blockId: string): Promise<any[]> {
     }
 
     cursor = response.next_cursor || undefined;
+    // 避免触发速率限制
+    if (cursor) await delay(350);
   } while (cursor);
 
   return children;
@@ -253,7 +279,7 @@ async function tableToMarkdown(block: any): Promise<string> {
 // ==================== 获取页面元信息 ====================
 async function getPageMeta(pageId: string): Promise<{ title: string; created: string; lastEdited: string }> {
   try {
-    const page = await notion.pages.retrieve({ page_id: pageId }) as any;
+    const page = await withRetry(() => notion.pages.retrieve({ page_id: pageId })) as any;
     const title = extractTitle(page);
     return {
       title: title || "Untitled",
@@ -266,7 +292,7 @@ async function getPageMeta(pageId: string): Promise<{ title: string; created: st
 }
 
 function extractTitle(page: any): string {
-  // 优先从 properties 找标题
+  // 优先从 properties 找标题类型字段
   const props = page.properties || {};
   for (const key of Object.keys(props)) {
     const prop = props[key];
@@ -340,12 +366,14 @@ async function searchAllPages(): Promise<{ id: string; title: string }[]> {
   console.log("🔍 搜索 Notion 工作区页面...");
 
   do {
-    const response = await notion.search({
-      filter: { property: "object", value: "page" },
-      sort: { direction: "descending", timestamp: "last_edited_time" },
-      page_size: 100,
-      start_cursor: cursor,
-    });
+    const response = await withRetry(() =>
+      notion.search({
+        filter: { property: "object", value: "page" },
+        sort: { direction: "descending", timestamp: "last_edited_time" },
+        page_size: 100,
+        start_cursor: cursor,
+      })
+    );
 
     for (const page of response.results) {
       const p = page as any;
@@ -354,6 +382,7 @@ async function searchAllPages(): Promise<{ id: string; title: string }[]> {
     }
 
     cursor = response.next_cursor || undefined;
+    if (cursor) await delay(350);
   } while (cursor);
 
   return pages;
@@ -367,11 +396,13 @@ async function queryDatabase(databaseId: string): Promise<{ id: string; title: s
   console.log(`🔍 搜索数据库 ${databaseId} ...`);
 
   do {
-    const response = await notion.databases.query({
-      database_id: databaseId,
-      page_size: 100,
-      start_cursor: cursor,
-    });
+    const response = await withRetry(() =>
+      notion.databases.query({
+        database_id: databaseId,
+        page_size: 100,
+        start_cursor: cursor,
+      })
+    );
 
     for (const page of response.results) {
       const p = page as any;
@@ -380,6 +411,7 @@ async function queryDatabase(databaseId: string): Promise<{ id: string; title: s
     }
 
     cursor = response.next_cursor || undefined;
+    if (cursor) await delay(350);
   } while (cursor);
 
   return pages;
@@ -436,7 +468,8 @@ async function main() {
   let failed = 0;
   let skipped = totalPages - pagesAfterSkip;
 
-  for (const page of pages) {
+  for (let i = 0; i < pages.length; i++) {
+    const page = pages[i];
     const filename = sanitizeFilename(page.title) + ".md";
     const outputPath = path.join(OUTPUT_DIR, filename);
     const ok = await exportPage(page.id, outputPath);
@@ -446,6 +479,8 @@ async function main() {
     } else {
       failed++;
     }
+    // 每页间隔 350ms，避免触发速率限制
+    if (i < pages.length - 1) await delay(350);
   }
 
   // 落盘已成功导出的页面记录
