@@ -6,23 +6,36 @@
  *   NOTION_API_KEY      - Notion Internal Integration Token (secret_xxx)
  *   NOTION_DATABASE_ID  - 可选：指定数据库 ID，只导出一个库；不填则导出所有可访问页面
  *   OUTPUT_DIR          - 输出目录，默认 ./output
+ *   EXPORT_LIMIT        - 可选：限制导出数量（如 2），不填则全量导出
+ *   SKIP_EXPORTED       - 可选：是否跳过已导出页面（默认 true）
  * 
  * 使用:
  *   npm run dev
  */
 
 import { Client } from "@notionhq/client";
+import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
+
+dotenv.config();
 
 // ==================== 配置 ====================
 const NOTION_API_KEY = process.env.NOTION_API_KEY;
 const NOTION_DATABASE_ID = process.env.NOTION_DATABASE_ID;
 const OUTPUT_DIR = process.env.OUTPUT_DIR || "./output";
+const EXPORT_LIMIT = process.env.EXPORT_LIMIT ? Number(process.env.EXPORT_LIMIT) : undefined;
+const SKIP_EXPORTED = parseBooleanEnv(process.env.SKIP_EXPORTED, true);
+const EXPORTED_STATE_FILENAME = ".exported-pages.json";
 
 // ==================== 初始化 ====================
 if (!NOTION_API_KEY) {
   console.error("❌ 缺少 NOTION_API_KEY，请设置环境变量");
+  process.exit(1);
+}
+
+if (EXPORT_LIMIT !== undefined && (!Number.isInteger(EXPORT_LIMIT) || EXPORT_LIMIT <= 0)) {
+  console.error("❌ EXPORT_LIMIT 必须是大于 0 的整数");
   process.exit(1);
 }
 
@@ -148,6 +161,39 @@ function richTextToMarkdown(richTexts: any[]): string {
 function plainText(richTexts: any[]): string {
   if (!richTexts || richTexts.length === 0) return "";
   return richTexts.map(rt => rt.plain_text || "").join("");
+}
+
+function parseBooleanEnv(value: string | undefined, defaultValue: boolean): boolean {
+  if (value === undefined) return defaultValue;
+  const normalized = value.trim().toLowerCase();
+  if (["1", "true", "yes", "y", "on"].includes(normalized)) return true;
+  if (["0", "false", "no", "n", "off"].includes(normalized)) return false;
+  console.error(`❌ SKIP_EXPORTED 值无效: ${value}，请使用 true/false`);
+  process.exit(1);
+}
+
+function loadExportedPageIds(stateFilePath: string): Set<string> {
+  if (!fs.existsSync(stateFilePath)) {
+    return new Set<string>();
+  }
+
+  try {
+    const raw = fs.readFileSync(stateFilePath, "utf-8");
+    const data = JSON.parse(raw) as { exportedPageIds?: string[] };
+    const ids = Array.isArray(data.exportedPageIds) ? data.exportedPageIds : [];
+    return new Set(ids);
+  } catch (err) {
+    console.warn(`⚠️ 读取导出记录失败，已忽略: ${(err as Error).message}`);
+    return new Set<string>();
+  }
+}
+
+function saveExportedPageIds(stateFilePath: string, exportedPageIds: Set<string>): void {
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    exportedPageIds: Array.from(exportedPageIds),
+  };
+  fs.writeFileSync(stateFilePath, JSON.stringify(payload, null, 2), "utf-8");
 }
 
 // ==================== 递归获取 Block Children ====================
@@ -358,6 +404,10 @@ async function main() {
   if (!fs.existsSync(OUTPUT_DIR)) {
     fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   }
+  const stateFilePath = path.join(OUTPUT_DIR, EXPORTED_STATE_FILENAME);
+  const exportedPageIds = loadExportedPageIds(stateFilePath);
+  console.log(`🗂️ 导出记录文件: ${path.resolve(stateFilePath)}`);
+  console.log(`🔁 重复处理策略: ${SKIP_EXPORTED ? "跳过已导出页面" : "强制重新导出"}`);
 
   // 获取所有页面
   let pages: { id: string; title: string }[];
@@ -367,24 +417,45 @@ async function main() {
     pages = await searchAllPages();
   }
 
-  console.log(`\n📊 共找到 ${pages.length} 个页面，开始导出...\n`);
+  const totalPages = pages.length;
+  if (SKIP_EXPORTED) {
+    pages = pages.filter(page => !exportedPageIds.has(page.id));
+  }
+  const pagesAfterSkip = pages.length;
+  if (EXPORT_LIMIT !== undefined) {
+    pages = pages.slice(0, EXPORT_LIMIT);
+    console.log(`\n🧪 限量导出模式: EXPORT_LIMIT=${EXPORT_LIMIT}，将导出 ${pages.length}/${pagesAfterSkip} 个待处理页面`);
+  } else {
+    console.log("\n🚀 全量导出模式");
+  }
+
+  console.log(`\n📊 共找到 ${totalPages} 个页面，待处理 ${pagesAfterSkip} 个，开始导出...\n`);
 
   // 导出每个页面
   let success = 0;
   let failed = 0;
+  let skipped = totalPages - pagesAfterSkip;
 
   for (const page of pages) {
     const filename = sanitizeFilename(page.title) + ".md";
     const outputPath = path.join(OUTPUT_DIR, filename);
     const ok = await exportPage(page.id, outputPath);
-    if (ok) success++;
-    else failed++;
+    if (ok) {
+      success++;
+      exportedPageIds.add(page.id);
+    } else {
+      failed++;
+    }
   }
+
+  // 落盘已成功导出的页面记录
+  saveExportedPageIds(stateFilePath, exportedPageIds);
 
   // 完成
   console.log("\n========================================");
-  console.log(`  ✅ 完成! 成功: ${success}  失败: ${failed}`);
+  console.log(`  ✅ 完成! 成功: ${success}  失败: ${failed}  跳过: ${skipped}`);
   console.log(`  📁 输出目录: ${path.resolve(OUTPUT_DIR)}`);
+  console.log(`  🗂️ 导出记录: ${path.resolve(stateFilePath)}`);
   console.log("========================================\n");
 
   if (failed > 0) {
